@@ -1,11 +1,10 @@
 // src/twilio/twilio.service.ts
-
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import { WebSocketServer } from 'ws';
 import { Server } from 'http';
 import WebSocket from 'ws';
-import { ConfigService } from '@nestjs/config';
 import { decode as mulawDecode, encode as mulawEncode } from 'mulaw-js';
+import { spawn } from 'child_process';
 
 interface QueuedAudio {
   type: 'input_audio_buffer.append';
@@ -25,30 +24,11 @@ export class TwilioService implements OnModuleInit {
   private queues = new Map<TwilioWebSocket, QueuedAudio[]>();
   private elevenReady = new Map<TwilioWebSocket, boolean>();
 
-  private apiKey = 'sk_084d3b8180a91bb56ba4410bfd4c843310f46e7327d0d2e2'
-  private agentId = 'agent_7201kbbzrwrnetv86dxckseqangd'
-
-
-
-  constructor(private config: ConfigService) {}
+  private apiKey = 'sk_084d3b8180a91bb56ba4410bfd4c843310f46e7327d0d2e2';
+  private agentId = 'agent_7201kbbzrwrnetv86dxckseqangd';
 
   onModuleInit() {
     console.log('🚀 Twilio Service initialized');
-
-    // const agentId = this.config.get('AGENT_ID');
-    const agentId = this.agentId
-
-
-    // const apiKey = this.config.get('ELEVEN_LAB_API_KEY');
-    const apiKey = this.apiKey
-    
-
-
-    if (!agentId || !apiKey) {
-      console.error('❌ Missing ElevenLabs credentials');
-    } else {
-      console.log('✅ ElevenLabs credentials loaded');
-    }
   }
 
   initServer(server: Server) {
@@ -59,19 +39,9 @@ export class TwilioService implements OnModuleInit {
     this.wss.on('connection', (ws: TwilioWebSocket) => {
       console.log('📞 Twilio connected');
 
-    
-
-      if (!this.agentId || !this.apiKey) {
-        console.error('❌ Missing ElevenLabs credentials');
-        ws.close();
-        return;
-      }
-
-      console.log('🔗 Connecting to ElevenLabs...');
-
       const eleven = new WebSocket(
         `wss://api.elevenlabs.io/v1/convai/conversation?agent_id=${this.agentId}`,
-        { headers: { 'xi-api-key': this.apiKey } }
+        { headers: { 'xi-api-key': this.apiKey }, perMessageDeflate: false }
       );
 
       this.elevenConnections.set(ws, eleven);
@@ -79,67 +49,41 @@ export class TwilioService implements OnModuleInit {
       this.elevenReady.set(ws, false);
       ws.cleanupDone = false;
 
-     
+      // ELEVENLABS EVENTS
       eleven.on('open', () => {
         console.log('✅ ElevenLabs WebSocket opened');
-
-        // conversation_start
-        eleven.send(
-          JSON.stringify({
-            type: 'conversation_start',
-            audio_format: { sample_rate: 8000, channels: 1 }
-          })
-        );
-
-        console.log('➡️ Sent conversation_start');
+        eleven.send(JSON.stringify({
+          type: 'conversation_start',
+          audio_format: { sample_rate: 16000, channels: 1 }
+        }));
       });
 
       eleven.on('message', (data: Buffer) => {
         try {
           const msg = JSON.parse(data.toString());
 
-          // ElevenLabs ready → flush queued audio
           if (msg.type === 'conversation_initiation_metadata') {
-            console.log('🎉 ElevenLabs ready for audio');
             this.elevenReady.set(ws, true);
-
             const queue = this.queues.get(ws) || [];
-            for (const audio of queue) {
-              eleven.send(JSON.stringify(audio));
-            }
+            for (const audio of queue) eleven.send(JSON.stringify(audio));
             this.queues.set(ws, []);
-          }
-
-          // ElevenLabs audio → Twilio (PCM16 → µ-law)
-          else if (msg.type === 'audio') {
-            if (!ws.streamSid || ws.readyState !== WebSocket.OPEN) return;
-
+          } else if (msg.type === 'audio' && ws.streamSid) {
             const pcm = Buffer.from(msg.audio_event?.audio_base_64 || '', 'base64');
             const mulawAudio = mulawEncode(pcm);
-
-            ws.send(
-              JSON.stringify({
-                event: 'media',
-                streamSid: ws.streamSid,
-                media: { payload: Buffer.from(mulawAudio).toString('base64') }
-              })
-            );
-          }
-
-          // ElevenLabs ping → pong
-          else if (msg.type === 'ping') {
-            eleven.send(
-              JSON.stringify({ type: 'pong', event_id: msg.ping_event?.event_id })
-            );
+            ws.send(JSON.stringify({
+              event: 'media',
+              streamSid: ws.streamSid,
+              media: { payload: Buffer.from(mulawAudio).toString('base64') }
+            }));
+          } else if (msg.type === 'ping') {
+            eleven.send(JSON.stringify({ type: 'pong', event_id: msg.ping_event?.event_id }));
           }
         } catch (err) {
           console.error('❌ ElevenLabs parse error:', err);
         }
       });
 
-      // ------------------------------
       // TWILIO EVENTS
-      // ------------------------------
       ws.on('message', (raw) => {
         try {
           const msg = JSON.parse(raw.toString());
@@ -155,29 +99,42 @@ export class TwilioService implements OnModuleInit {
             case 'media':
               if (!msg.media?.payload) return;
 
-              // Twilio µ-law → PCM16
               const mulaw = Buffer.from(msg.media.payload, 'base64');
-              const pcmSamples = mulawDecode(mulaw);
+              const pcm8k = Buffer.from(mulawDecode(mulaw)); // Buffer ensure
 
-              const audioChunk: QueuedAudio = {
-                type: 'input_audio_buffer.append',
-                audio: Buffer.from(pcmSamples).toString('base64')
-              };
+              // FFmpeg resampling 8k -> 16k
+              const ffmpeg = spawn('ffmpeg', [
+                '-f', 's16le', '-ar', '8000', '-ac', '1',
+                '-i', 'pipe:0',
+                '-ar', '16000', '-ac', '1',
+                '-f', 's16le', 'pipe:1'
+              ]);
 
-              // Only send if ElevenLabs ready
-              if (this.elevenReady.get(ws)) {
-                if (eleven.readyState === WebSocket.OPEN) {
-                  eleven.send(JSON.stringify(audioChunk));
+              const chunks: Buffer[] = [];
+              ffmpeg.stdout.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+              ffmpeg.stderr.on('data', (data) => console.log('FFmpeg:', data.toString()));
+              ffmpeg.on('error', (err) => console.error('FFmpeg error:', err));
+
+              ffmpeg.stdin.write(pcm8k);
+              ffmpeg.stdin.end();
+
+              ffmpeg.on('close', () => {
+                const pcm16 = Buffer.concat(chunks);
+                const audioChunk: QueuedAudio = {
+                  type: 'input_audio_buffer.append',
+                  audio: pcm16.toString('base64')
+                };
+
+                if (this.elevenReady.get(ws)) eleven.send(JSON.stringify(audioChunk));
+                else {
+                  const q = this.queues.get(ws) || [];
+                  if (q.length < 100) q.push(audioChunk);
+                  this.queues.set(ws, q);
                 }
-              } else {
-                const q = this.queues.get(ws) || [];
-                if (q.length < 50) q.push(audioChunk);
-                this.queues.set(ws, q);
-              }
+              });
               break;
 
             case 'stop':
-              console.log('⏹️ Twilio stopped');
               if (eleven.readyState === WebSocket.OPEN) {
                 eleven.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
                 eleven.send(JSON.stringify({ type: 'response.create' }));
@@ -189,16 +146,13 @@ export class TwilioService implements OnModuleInit {
         }
       });
 
-      // ------------------------------
       // CLEANUP
-      // ------------------------------
       ws.on('close', () => this.cleanup(ws));
       ws.on('error', (err) => console.error('❌ Twilio WS error:', err.message));
 
       ws.pingInterval = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) ws.ping();
-        if (eleven.readyState === WebSocket.OPEN)
-          eleven.send(JSON.stringify({ type: 'ping' }));
+        if (eleven.readyState === WebSocket.OPEN) eleven.send(JSON.stringify({ type: 'ping' }));
       }, 30000);
     });
 
@@ -207,9 +161,7 @@ export class TwilioService implements OnModuleInit {
         this.wss.handleUpgrade(req, socket, head, (ws) =>
           this.wss.emit('connection', ws as TwilioWebSocket, req)
         );
-      } else {
-        socket.destroy();
-      }
+      } else socket.destroy();
     });
 
     console.log('🔉 WebSocket listening on /voice');
@@ -219,19 +171,13 @@ export class TwilioService implements OnModuleInit {
     if (ws.cleanupDone) return;
     ws.cleanupDone = true;
 
-    console.log('🧹 Cleaning session...');
-
     if (ws.pingInterval) clearInterval(ws.pingInterval);
 
     const eleven = this.elevenConnections.get(ws);
-    if (eleven && eleven.readyState === WebSocket.OPEN) {
-      eleven.close(1000, 'Twilio disconnected');
-    }
+    if (eleven && eleven.readyState === WebSocket.OPEN) eleven.close(1000, 'Twilio disconnected');
 
     this.elevenConnections.delete(ws);
     this.queues.delete(ws);
     this.elevenReady.delete(ws);
-
-    console.log('✅ Cleanup complete');
   }
 }

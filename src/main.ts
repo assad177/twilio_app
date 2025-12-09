@@ -1,19 +1,25 @@
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
+import { config } from 'dotenv';
 import { TwilioService } from './twilio/twilio.service';
-import * as http from 'http';
+
+config();
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
-  const server = http.createServer(app.getHttpAdapter().getInstance());
-
-  
   const twilioService = app.get(TwilioService);
-  twilioService.initServer(server);
 
-  await server.listen(3000, () => {
-    console.log('🌐 Server listening on http://134.199.166.202:3000');
+  await app.init();
+
+  twilioService.initServer(app.getHttpServer());
+
+  app.enableCors({
+    origin: 'http://localhost:3001',
   });
+
+  await app.listen(3000);
+  console.log('the app is running on port 3000');
 }
+
 bootstrap();
